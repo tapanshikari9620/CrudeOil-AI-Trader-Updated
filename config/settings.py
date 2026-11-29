@@ -102,7 +102,7 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("MCX_MARKET_OPEN_TIME", "09:00")
     )
     mcx_market_close_time: str = Field(
-        default_factory=lambda: os.getenv("MCX_MARKET_CLOSE_TIME", "23:30")
+        default_factory=lambda: os.getenv("MCX_MARKET_CLOSE_TIME", "23:55")
     )
     live_contract_refresh_seconds: float = Field(
         default_factory=lambda: float(os.getenv("LIVE_CONTRACT_REFRESH_SECONDS", "900"))
@@ -177,11 +177,13 @@ class Settings(BaseModel):
         ):
             raise ValueError("LIVE_MAX_CONTRACTS_PER_CYCLE must be between 1 and 500")
 
-        for name in ("mcx_market_open_time", "mcx_market_close_time"):
-            try:
-                datetime.strptime(getattr(self, name), "%H:%M")
-            except ValueError as exc:
-                raise ValueError(f"{name.upper()} must use HH:MM") from exc
+        try:
+            market_open = datetime.strptime(self.mcx_market_open_time, "%H:%M").time()
+            market_close = datetime.strptime(self.mcx_market_close_time, "%H:%M").time()
+        except ValueError as exc:
+            raise ValueError("MCX_MARKET_OPEN_TIME and MCX_MARKET_CLOSE_TIME must use HH:MM") from exc
+        if market_open >= market_close:
+            raise ValueError("MCX market open time must be earlier than market close time")
 
         return self
 

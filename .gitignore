@@ -1,4 +1,3 @@
-@'
 # Python environment
 .venv/
 venv/
@@ -43,7 +42,6 @@ build/
 # OS files
 .DS_Store
 Thumbs.db
-'@ | Set-Content -Path .gitignore -Encoding UTF8
 # Local Git configuration backups
 .gitignore.before_github_backup
 

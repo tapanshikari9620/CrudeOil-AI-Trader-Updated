@@ -589,7 +589,7 @@ class ContinuousMarketDataCollector:
         local_now = now.astimezone(MARKET_TZ)
         start = datetime_time.fromisoformat(self.config.mcx_market_open_time)
         end = datetime_time.fromisoformat(self.config.mcx_market_close_time)
-        if local_now.weekday() >= 5 or not start <= local_now.time().replace(tzinfo=None) <= end:
+        if local_now.weekday() >= 5 or not start <= local_now.time().replace(tzinfo=None) < end:
             return False, "OUTSIDE_CONFIGURED_MCX_HOURS"
 
         monotonic_now = self.clock()

@@ -1,7 +1,7 @@
 ﻿from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
 from database.db_connection import Base
@@ -43,6 +43,12 @@ def register_verified_option(
 def session_factory():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO paper_emergency_stop_state "
+            "(id, enabled, reason, updated_at) "
+            "VALUES (1, 0, '', CURRENT_TIMESTAMP)"
+        ))
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     yield factory
     engine.dispose()

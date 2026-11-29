@@ -45,6 +45,12 @@ METADATA = {
 def session_factory():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO paper_emergency_stop_state "
+            "(id, enabled, reason, updated_at) "
+            "VALUES (1, 0, '', CURRENT_TIMESTAMP)"
+        ))
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     yield factory
     engine.dispose()
@@ -723,3 +729,230 @@ def test_daily_trade_count_persists_after_controller_restart(session_factory):
     )
 
     assert next_day_count == 0
+
+@pytest.mark.parametrize("wrong_tick_size", [0.05, 1.0])
+def test_entry_rejects_tick_size_different_from_verified_contract(
+    session_factory, wrong_tick_size
+):
+    key = "MCX_FO|CRUDEOIL26JAN7000CE"
+    register_verified_option(session_factory, key, "CE")
+    engine = PaperExecutionEngine(session_factory=session_factory)
+
+    with pytest.raises(ValueError, match="tick size"):
+        engine.open_long_option(
+            key, 10, 10.0, 10.1, wrong_tick_size, 8.0, 12.0,
+            STAMP, option_type="CE"
+        )
+
+    with session_factory() as session:
+        assert session.scalar(
+            select(PaperTrade.id).where(PaperTrade.status == "OPEN")
+        ) is None
+
+
+def test_direct_manual_exit_rejects_wrong_tick_size(session_factory):
+    engine, trade_id = create_position(session_factory)
+
+    with pytest.raises(ValueError, match="tick size"):
+        engine.close_trade(
+            trade_id, 10.0, 10.1, 0.05, timestamp=STAMP
+        )
+
+    with session_factory() as session:
+        assert session.get(PaperTrade, trade_id).status == "OPEN"
+
+
+def test_quote_manual_exit_rejects_wrong_tick_size(session_factory):
+    engine, trade_id = create_position(session_factory)
+    quote = option_quote(timestamp=STAMP + timedelta(seconds=1))
+    quote["tick_size"] = 0.05
+
+    with pytest.raises(ValueError, match="tick size"):
+        engine.close_trade_from_quote(
+            trade_id, quote, now=STAMP + timedelta(seconds=1)
+        )
+
+    with session_factory() as session:
+        assert session.get(PaperTrade, trade_id).status == "OPEN"
+
+
+def test_automatic_quote_processing_rejects_wrong_tick_size_without_mutation(
+    session_factory,
+):
+    engine, trade_id = create_position(session_factory)
+    quote = option_quote(timestamp=STAMP + timedelta(seconds=1))
+    quote["tick_size"] = 0.05
+
+    with pytest.raises(ValueError, match="tick size"):
+        engine.process_quote(quote, now=STAMP + timedelta(seconds=1))
+
+    with session_factory() as session:
+        trade = session.get(PaperTrade, trade_id)
+        assert trade.status == "OPEN"
+        assert trade.last_quote_at is None
+        assert trade.last_mark_price is None
+
+
+@pytest.mark.parametrize(
+    "contract_status, expiry",
+    [
+        ("INACTIVE", "2099-12-31"),
+        ("ACTIVE", "2020-01-01"),
+    ],
+)
+def test_existing_position_can_still_be_closed_when_contract_is_inactive_or_expired(
+    session_factory, contract_status, expiry
+):
+    engine, trade_id = create_position(session_factory)
+
+    with session_factory.begin() as session:
+        instrument = session.get(
+            VerifiedInstrument, "MCX_FO|CRUDEOIL26JAN7000CE"
+        )
+        instrument.contract_status = contract_status
+        instrument.expiry = expiry
+
+    # Existing positions must remain closable. This is an exit, not a new entry.
+    engine.close_trade(
+        trade_id, 10.0, 10.1, 0.1, timestamp=STAMP
+    )
+
+    with session_factory() as session:
+        assert session.get(PaperTrade, trade_id).status == "CLOSED"
+
+@pytest.mark.parametrize(
+    "exit_path",
+    ["direct", "manual_quote", "automatic_quote"],
+)
+def test_exit_rejects_verified_option_type_mismatch(session_factory, exit_path):
+    engine, trade_id = create_position(session_factory, option_type="CE")
+
+    # Simulate inconsistent verified metadata in the isolated test database.
+    with session_factory.begin() as session:
+        instrument = session.get(
+            VerifiedInstrument, "MCX_FO|CRUDEOIL26JAN7000CE"
+        )
+        instrument.instrument_type = "PE"
+
+    quote = option_quote(timestamp=STAMP)
+    quote["instrument_type"] = "CE"
+
+    with pytest.raises(ValueError, match="option type"):
+        if exit_path == "direct":
+            engine.close_trade(
+                trade_id, 10.0, 10.1, 0.1, timestamp=STAMP
+            )
+        elif exit_path == "manual_quote":
+            engine.close_trade_from_quote(
+                trade_id, quote, now=STAMP
+            )
+        else:
+            engine.process_quote(quote, now=STAMP)
+
+    with session_factory() as session:
+        trade = session.get(PaperTrade, trade_id)
+        assert trade.status == "OPEN"
+        assert trade.exit_price is None
+
+
+@pytest.mark.parametrize(
+    "exit_path",
+    ["direct", "manual_quote", "automatic_quote"],
+)
+def test_legacy_null_option_type_remains_closable(session_factory, exit_path):
+    engine, trade_id = create_position(session_factory, option_type="CE")
+
+    # Simulate a legacy position whose nullable option_type was not backfilled.
+    with session_factory.begin() as session:
+        trade = session.get(PaperTrade, trade_id)
+        trade.option_type = None
+
+    quote = option_quote(timestamp=STAMP)
+    quote["instrument_type"] = "CE"
+
+    if exit_path == "direct":
+        engine.close_trade(trade_id, 10.0, 10.1, 0.1, timestamp=STAMP)
+    elif exit_path == "manual_quote":
+        engine.close_trade_from_quote(trade_id, quote, now=STAMP)
+    else:
+        # A low bid triggers the existing stop-loss exit.
+        stop_quote = option_quote(ltp=7.8, bid=7.5, ask=7.8)
+        stop_quote["instrument_type"] = "CE"
+        engine.process_quote(stop_quote, now=STAMP)
+
+    with session_factory() as session:
+        trade = session.get(PaperTrade, trade_id)
+        assert trade.status == "CLOSED"
+
+
+def _protected_position_state(trade):
+    """Capture every field that rejected quote processing must leave untouched."""
+    return {
+        "status": trade.status,
+        "exit_price": trade.exit_price,
+        "last_quote_at": trade.last_quote_at,
+        "last_mark_price": trade.last_mark_price,
+        "unrealized_pnl": trade.unrealized_pnl,
+        "peak_mark_price": trade.peak_mark_price,
+        "stop_loss": trade.stop_loss,
+    }
+
+
+@pytest.mark.parametrize("exit_path", ["manual_quote", "automatic_quote"])
+def test_legacy_null_option_type_rejects_quote_type_mismatch_without_mutation(
+    session_factory, exit_path
+):
+    engine, trade_id = create_position(session_factory, option_type="CE")
+    with session_factory.begin() as session:
+        trade = session.get(PaperTrade, trade_id)
+        trade.option_type = None
+
+    with session_factory() as session:
+        before = _protected_position_state(session.get(PaperTrade, trade_id))
+
+    quote = option_quote(timestamp=STAMP + timedelta(seconds=1))
+    quote["instrument_type"] = "PE"
+    with pytest.raises(ValueError, match="option type"):
+        if exit_path == "manual_quote":
+            engine.close_trade_from_quote(
+                trade_id, quote, now=STAMP + timedelta(seconds=1)
+            )
+        else:
+            engine.process_quote(quote, now=STAMP + timedelta(seconds=1))
+
+    with session_factory() as session:
+        after = _protected_position_state(session.get(PaperTrade, trade_id))
+    assert after == before
+
+
+@pytest.mark.parametrize("invalid_verified_type", ["FUT", "UNKNOWN", "ce", ""])
+@pytest.mark.parametrize("exit_path", ["direct", "manual_quote", "automatic_quote"])
+def test_exit_rejects_invalid_verified_option_type_without_mutation(
+    session_factory, invalid_verified_type, exit_path
+):
+    engine, trade_id = create_position(session_factory, option_type="CE")
+    with session_factory.begin() as session:
+        instrument = session.get(
+            VerifiedInstrument, "MCX_FO|CRUDEOIL26JAN7000CE"
+        )
+        instrument.instrument_type = invalid_verified_type
+
+    with session_factory() as session:
+        before = _protected_position_state(session.get(PaperTrade, trade_id))
+
+    quote = option_quote(timestamp=STAMP + timedelta(seconds=1))
+    with pytest.raises(ValueError, match="option type"):
+        if exit_path == "direct":
+            engine.close_trade(
+                trade_id, 10.0, 10.1, 0.1, timestamp=STAMP + timedelta(seconds=1)
+            )
+        elif exit_path == "manual_quote":
+            engine.close_trade_from_quote(
+                trade_id, quote, now=STAMP + timedelta(seconds=1)
+            )
+        else:
+            engine.process_quote(quote, now=STAMP + timedelta(seconds=1))
+
+    with session_factory() as session:
+        after = _protected_position_state(session.get(PaperTrade, trade_id))
+    assert after == before

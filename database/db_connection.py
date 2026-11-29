@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
@@ -88,9 +90,12 @@ def initialize_database() -> None:
     """Create all SQLAlchemy model tables used by the project."""
     from database import models  # noqa: F401
     _assert_single_open_position(engine)
+    emergency_table_existed = inspect(engine).has_table("paper_emergency_stop_state")
     Base.metadata.create_all(bind=engine)
+    _initialize_emergency_stop_state(engine, table_existed=emergency_table_existed)
     _migrate_paper_trade_columns(engine)
     _migrate_phase2_columns(engine)
+    _migrate_paper_trade_daily_quotas(engine)
     _assert_no_stuck_closing_positions(engine)
 
 
@@ -194,6 +199,25 @@ def _migrate_phase2_columns(target_engine) -> None:
             ))
 
 
+def _initialize_emergency_stop_state(target_engine, *, table_existed: bool) -> None:
+    """Initialize the singleton as disabled only when creating the table for the first time.
+
+    If an existing table has a missing row, do not silently clear the stop:
+    runtime checks will fail closed until an operator repairs it explicitly.
+    """
+    if target_engine.dialect.name != "sqlite":
+        raise RuntimeError("Persistent PAPER emergency-stop state currently requires SQLite")
+    if table_existed:
+        return
+    with target_engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO paper_emergency_stop_state "
+            "(id, enabled, reason, updated_at) "
+            "VALUES (1, 0, '', CURRENT_TIMESTAMP) "
+            "ON CONFLICT(id) DO NOTHING"
+        ))
+
+
 def init_db() -> None:
     """Compatibility wrapper for older imports that expect init_db()."""
     initialize_database()
@@ -201,3 +225,42 @@ def init_db() -> None:
 
 def get_session():
     return SessionLocal()
+
+
+def _migrate_paper_trade_daily_quotas(target_engine) -> None:
+    """Idempotently backfill daily quota counts from existing PAPER trades."""
+    if not inspect(target_engine).has_table("paper_trades"):
+        return
+    market_tz = ZoneInfo("Asia/Kolkata")
+    daily_counts: dict[str, int] = {}
+    with target_engine.connect() as connection:
+        rows = connection.execute(text(
+            "SELECT opened_at FROM paper_trades WHERE opened_at IS NOT NULL"
+        )).all()
+    for (raw_value,) in rows:
+        if isinstance(raw_value, datetime):
+            opened_at = raw_value
+        else:
+            try:
+                opened_at = datetime.fromisoformat(str(raw_value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+        if opened_at.tzinfo is None or opened_at.utcoffset() is None:
+            opened_at = opened_at.replace(tzinfo=timezone.utc)
+        day = opened_at.astimezone(market_tz).date().isoformat()
+        daily_counts[day] = daily_counts.get(day, 0) + 1
+
+    if not daily_counts:
+        return
+    if target_engine.dialect.name != "sqlite":
+        raise RuntimeError("Daily quota migration currently requires SQLite")
+    with target_engine.begin() as connection:
+        for day, count in daily_counts.items():
+            connection.execute(text(
+                "INSERT INTO paper_trade_daily_quotas "
+                "(trade_date, trade_count, updated_at) "
+                "VALUES (:day, :count, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(trade_date) DO UPDATE SET "
+                "trade_count = MAX(paper_trade_daily_quotas.trade_count, excluded.trade_count), "
+                "updated_at = CURRENT_TIMESTAMP"
+            ), {"day": day, "count": count})

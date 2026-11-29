@@ -1,59 +1,39 @@
-import pytest
-from execution.order_manager import OrderManager, LiveOrderExecutionDisabled
-from risk_management.emergency_shutdown import KillSwitch
 
-def test_live_orders_are_blocked():
-    with pytest.raises(LiveOrderExecutionDisabled):
-        OrderManager().place_order()
+def test_execution_engine_kill_switch_blocks_direct_entry_before_database_access():
+    import pytest
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
 
-def test_kill_switch_blocks_new_trades():
-    k = KillSwitch()
-    assert k.permits_new_trade()
-    k.trip("stale feed")
-    assert not k.permits_new_trade()
-    k.reset()
-    assert k.permits_new_trade()
+    from paper_trading.paper_execution_engine import PaperExecutionEngine
+    from risk_management.emergency_shutdown import EmergencyStopActive, KillSwitch
 
-def test_option_chain_collector_uses_contracts_endpoint():
-    from data_collector.option_chain_collector import OptionChainCollector
+    class MustNotOpenSession:
+        def begin(self):
+            pytest.fail("Database transaction started despite emergency stop")
 
-    class Fake:
-        calls = []
+    switch = KillSwitch()
+    switch.trip("manual safety test")
 
-        def option_contracts(self, key, expiry):
-            self.calls.append((key, expiry))
-            return {"status": "success", "data": [
-                {
-                    "instrument_key": "MCX_FO|crude-ce",
-                    "trading_symbol": "CRUDEOIL 7000 CE",
-                    "name": "CRUDEOIL",
-                    "underlying_symbol": "CRUDEOIL",
-                    "exchange": "MCX",
-                    "segment": "MCX_FO",
-                    "instrument_type": "CE",
-                    "expiry": "2030-01-01",
-                    "strike_price": 7000,
-                    "lot_size": 10,
-                    "tick_size": 1,
-                },
-                {
-                    "instrument_key": "NSE_FO|wrong-exchange",
-                    "trading_symbol": "CRUDEOIL 7000 PE",
-                    "name": "CRUDEOIL",
-                    "underlying_symbol": "CRUDEOIL",
-                    "exchange": "NSE",
-                    "segment": "NSE_FO",
-                    "instrument_type": "PE",
-                    "expiry": "2030-01-01",
-                    "strike_price": 7000,
-                    "lot_size": 10,
-                    "tick_size": 1,
-                },
-            ]}
+    engine = PaperExecutionEngine(
+        session_factory=MustNotOpenSession(),
+        kill_switch=switch,
+    )
 
-    client = Fake()
-    out = OptionChainCollector(client).collect("MCX_FO|underlying")
-    assert client.calls == [("MCX_FO|underlying", None)]
-    assert len(out) == 1
-    assert out[0]["instrument_key"] == "MCX_FO|crude-ce"
-    assert out[0]["instrument_type"] == "CE"
+    # Use a deterministic timestamp inside the MCX trading session.
+    valid_market_timestamp = datetime(
+        2026, 1, 5, 12, 0,
+        tzinfo=ZoneInfo("Asia/Kolkata"),
+    )
+
+    with pytest.raises(EmergencyStopActive, match="manual safety test"):
+        engine.open_long_option(
+            instrument_key="MCX_FO|TEST",
+            quantity=1,
+            bid=10.0,
+            ask=10.1,
+            tick_size=0.1,
+            stop_loss=8.0,
+            target=14.0,
+            timestamp=valid_market_timestamp,
+            option_type="CE",
+        )

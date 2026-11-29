@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -266,6 +267,18 @@ class PaperTrade(Base):
     )
 
 
+class PaperTradeDailyQuota(Base):
+    """Persistent per-IST-date count of PAPER entries (closed trades still count)."""
+    __tablename__ = "paper_trade_daily_quotas"
+
+    trade_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+
+
 class SystemEvent(Base):
     __tablename__ = "system_events"
 
@@ -276,3 +289,16 @@ class SystemEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now
     )
+
+class PaperEmergencyStopState(Base):
+    """Singleton persistent emergency-stop state for PAPER entry protection."""
+
+    __tablename__ = "paper_emergency_stop_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="Emergency stop state not initialized")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+

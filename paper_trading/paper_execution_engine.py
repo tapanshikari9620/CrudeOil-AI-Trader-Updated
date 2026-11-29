@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import select, update, text
 from sqlalchemy.exc import IntegrityError
 
 from database.db_connection import SessionLocal
 from database.models import PaperTrade, VerifiedInstrument
 from paper_trading.paper_broker import PaperBroker, PaperFill
 from risk_management.stoploss import trailing_stop_from_peak
+from risk_management.emergency_shutdown import KillSwitch
 
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
@@ -24,12 +25,105 @@ class PositionAlreadyClosed(ValueError):
     """Raised when another exit path has already claimed the open position."""
 
 
+class DailyTradeLimitExceeded(ValueError):
+    """Raised when the persistent per-IST-day PAPER entry quota is exhausted."""
+
+
+class MarketSessionClosed(ValueError):
+    """Raised when a new PAPER entry is attempted outside the configured MCX session."""
+
+
 class PaperExecutionEngine:
     """Manage simulated long-option orders and quote-driven position exits."""
 
-    def __init__(self, broker: PaperBroker | None = None, session_factory=None):
+    def __init__(
+        self,
+        broker: PaperBroker | None = None,
+        session_factory=None,
+        *,
+        max_trades_per_day: int = 5,
+        market_open_time: str = "09:00",
+        market_close_time: str = "23:55",
+        kill_switch: KillSwitch | None = None,
+    ):
+        if isinstance(max_trades_per_day, bool) or not isinstance(max_trades_per_day, int) or not 1 <= max_trades_per_day <= 5:
+            raise ValueError("max_trades_per_day must be between 1 and 5")
         self.broker = broker or PaperBroker()
         self.session_factory = session_factory or SessionLocal
+        # The controller and every entry path use this same execution-engine guard.
+        self.kill_switch = (
+            kill_switch if kill_switch is not None
+            else KillSwitch(session_factory=self.session_factory)
+        )
+        self.max_trades_per_day = max_trades_per_day
+        self.market_open_time = time.fromisoformat(market_open_time)
+        self.market_close_time = time.fromisoformat(market_close_time)
+        if self.market_open_time >= self.market_close_time:
+            raise ValueError("MCX market session must have open time before close time")
+
+    def configure_market_limits(self, *, max_trades_per_day: int, market_open_time: str, market_close_time: str) -> None:
+        if isinstance(max_trades_per_day, bool) or not isinstance(max_trades_per_day, int) or not 1 <= max_trades_per_day <= 5:
+            raise ValueError("max_trades_per_day must be between 1 and 5")
+        open_time = time.fromisoformat(market_open_time)
+        close_time = time.fromisoformat(market_close_time)
+        if open_time >= close_time:
+            raise ValueError("MCX market session must have open time before close time")
+        self.max_trades_per_day = max_trades_per_day
+        self.market_open_time = open_time
+        self.market_close_time = close_time
+
+    def _reserve_daily_quota(self, session, opened_at: datetime) -> None:
+        """Atomically reserve one slot in the same transaction as trade creation."""
+        if session.bind.dialect.name != "sqlite":
+            raise RuntimeError("Atomic daily PAPER quota enforcement currently requires SQLite")
+        trade_day = opened_at.astimezone(MARKET_TZ).date().isoformat()
+        session.execute(text(
+            "INSERT INTO paper_trade_daily_quotas (trade_date, trade_count, updated_at) "
+            "VALUES (:day, 0, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(trade_date) DO NOTHING"
+        ), {"day": trade_day})
+        result = session.execute(text(
+            "UPDATE paper_trade_daily_quotas "
+            "SET trade_count = trade_count + 1, updated_at = CURRENT_TIMESTAMP "
+            "WHERE trade_date = :day AND trade_count < :limit"
+        ), {"day": trade_day, "limit": self.max_trades_per_day})
+        if result.rowcount != 1:
+            raise DailyTradeLimitExceeded(
+                f"Maximum {self.max_trades_per_day} PAPER entries reached for IST trading date {trade_day}"
+            )
+
+    @staticmethod
+    def _validate_tick_size(verified_tick_size, supplied_tick_size) -> None:
+        """Require the supplied tick size to match verified contract metadata."""
+        values = (
+            (verified_tick_size, "verified tick size"),
+            (supplied_tick_size, "supplied tick size"),
+        )
+        normalized = []
+
+        for value, label in values:
+            if isinstance(value, bool):
+                raise ValueError(f"Invalid {label}")
+
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid {label}") from exc
+
+            if not math.isfinite(numeric) or numeric <= 0:
+                raise ValueError(f"Invalid {label}")
+
+            normalized.append(numeric)
+
+        if not math.isclose(
+            normalized[0],
+            normalized[1],
+            rel_tol=0.0,
+            abs_tol=1e-9,
+        ):
+            raise ValueError(
+                "Supplied tick size does not match verified contract tick size"
+            )
 
     @staticmethod
     def _validate_verified_option(
@@ -98,6 +192,7 @@ class PaperExecutionEngine:
         option_type: str | None = None,
     ) -> int:
         """Create a paper-only long option position; never calls a broker API."""
+        # Validate caller-supplied values before opening the entry transaction.
         if not isinstance(instrument_key, str) or not instrument_key.strip():
             raise ValueError("instrument_key is required")
 
@@ -108,6 +203,12 @@ class PaperExecutionEngine:
 
         opened_at = timestamp or datetime.now(timezone.utc)
         self._require_aware(opened_at, "trade timestamp")
+        market_local_time = opened_at.astimezone(MARKET_TZ).time().replace(tzinfo=None)
+        if not (self.market_open_time <= market_local_time < self.market_close_time):
+            raise MarketSessionClosed(
+                f"New PAPER entries are allowed only from {self.market_open_time:%H:%M} "
+                f"to before {self.market_close_time:%H:%M} IST"
+            )
 
         if (
             isinstance(stop_loss, bool)
@@ -121,14 +222,29 @@ class PaperExecutionEngine:
         ):
             raise ValueError("Require finite positive stop_loss below target")
 
+        # An in-memory switch can reject immediately without touching the database.
+        # Persistent switches are deliberately checked only inside the entry transaction
+        # below, where their SQLite write reservation serializes entry against trip/reset.
+        if not self.kill_switch.persistent:
+            self.kill_switch.require_new_trade_permitted()
+
         try:
             with self.session_factory.begin() as session:
+                # Persistent guard is checked inside the same transaction as entry.
+                # A missing/unreadable row fails closed; SQLite write reservation
+                # serializes this authorization against concurrent trip/reset calls.
+                self.kill_switch.require_new_trade_permitted(session=session)
+
                 # Metadata and quantity checks happen before any simulated fill.
-                self._validate_verified_option(
+                verified_instrument = self._validate_verified_option(
                     session=session,
                     instrument_key=instrument_key,
                     quantity=quantity,
                     option_type=option_type,
+                )
+                self._validate_tick_size(
+                    verified_instrument.tick_size,
+                    tick_size,
                 )
 
                 # Global limit: at most one OPEN paper position across all contracts.
@@ -139,6 +255,10 @@ class PaperExecutionEngine:
                     raise DuplicateOpenPosition(
                         "A global open paper position already exists"
                     )
+
+                # Reserve quota atomically in the same transaction as the trade.
+                # Any later failure rolls the reservation back with the trade.
+                self._reserve_daily_quota(session, opened_at)
 
                 # This is a local PAPER fill only; no broker order API is called.
                 fill = self.broker.market_fill(
@@ -191,6 +311,23 @@ class PaperExecutionEngine:
 
         return trade_id
 
+    @staticmethod
+    def _validate_exit_option_type(
+        verified_instrument: VerifiedInstrument,
+        trade_option_type: str | None,
+        quote_option_type: str | None = None,
+    ) -> None:
+        """Require stored metadata and any supplied quote to agree on CE/PE."""
+        verified_type = verified_instrument.instrument_type
+        if verified_type not in {"CE", "PE"}:
+            raise ValueError("Verified instrument option type is invalid for exit")
+        if trade_option_type is not None and trade_option_type != verified_type:
+            raise ValueError("Verified contract option type mismatch on exit")
+        if quote_option_type is not None and quote_option_type != verified_type:
+            raise ValueError(
+                "Quote option type does not match verified contract option type on exit"
+            )
+
     def close_trade(
             self,
             trade_id: int,
@@ -201,6 +338,7 @@ class PaperExecutionEngine:
             timestamp: datetime | None = None,
             *,
             exit_reason: str = "MANUAL",
+            _quote_option_type: str | None = None,
     ) -> float:
         """Close one open position with a simulated sell fill."""
         closed_at = timestamp or datetime.now(timezone.utc)
@@ -210,6 +348,24 @@ class PaperExecutionEngine:
             trade = session.get(PaperTrade, trade_id)
             if trade is None or trade.status != "OPEN":
                 raise ValueError("Open paper trade not found")
+
+            # Existing positions remain closable even if the contract expires
+            # or becomes inactive. Validate option type and tick size on exit.
+            verified_instrument = session.get(
+                VerifiedInstrument, trade.instrument_key
+            )
+            if verified_instrument is None:
+                raise ValueError("Verified instrument metadata missing for exit")
+            # Legacy NULL trade types are allowed only when verified metadata is
+            # a valid option type; quote-based exits must also match that metadata.
+            self._validate_exit_option_type(
+                verified_instrument, trade.option_type, _quote_option_type
+            )
+            self._validate_tick_size(
+                verified_instrument.tick_size,
+                tick_size,
+            )
+
             fill = self.broker.market_fill(
                 trade.instrument_key, "SELL", trade.quantity, bid, ask, tick_size, closed_at
             )
@@ -234,8 +390,8 @@ class PaperExecutionEngine:
                 raise ValueError("Open paper trade not found")
             if trade.instrument_key != normalized["instrument_key"]:
                 raise ValueError("Manual-exit quote does not match the open trade instrument")
-            if trade.option_type and trade.option_type != normalized["option_type"]:
-                raise ValueError("Manual-exit quote option type does not match the open trade")
+            # The definitive stored/verified/quote comparison is repeated inside
+            # close_trade's transaction to avoid a check-then-close race.
         return self.close_trade(
             trade_id,
             normalized["bid_price"],
@@ -244,6 +400,7 @@ class PaperExecutionEngine:
             charges=charges,
             timestamp=normalized["timestamp"],
             exit_reason=exit_reason,
+            _quote_option_type=normalized["option_type"],
         )
 
     def process_quote(
@@ -273,8 +430,22 @@ class PaperExecutionEngine:
                 )
             ).scalars().all()
             for trade in positions:
-                if trade.option_type and trade.option_type != normalized["option_type"]:
-                    raise ValueError("Quote option type does not match the open paper position")
+                # Check the authoritative tick before mutating any position state.
+                verified_instrument = session.get(
+                    VerifiedInstrument, trade.instrument_key
+                )
+                if verified_instrument is None:
+                    raise ValueError(
+                        "Verified instrument metadata missing for quote processing"
+                    )
+                self._validate_tick_size(
+                    verified_instrument.tick_size,
+                    normalized["tick_size"],
+                )
+
+                self._validate_exit_option_type(
+                    verified_instrument, trade.option_type, normalized["option_type"]
+                )
                 if trade.last_quote_at is not None:
                     previous = self._as_utc(trade.last_quote_at)
                     if normalized["timestamp"] <= previous:

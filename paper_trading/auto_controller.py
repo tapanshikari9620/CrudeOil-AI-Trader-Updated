@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import logging
 import math
@@ -84,6 +84,11 @@ class PaperTradingController:
         self.repository = repository
         self.execution = execution
         self.config = config
+        self.execution.configure_market_limits(
+            max_trades_per_day=config.max_trades_per_day,
+            market_open_time=config.mcx_market_open_time,
+            market_close_time=config.mcx_market_close_time,
+        )
         self.sleep = sleep
         self.collector = ContinuousMarketDataCollector(client, repository, config=config)
         self._last_options_poll = 0.0
@@ -316,6 +321,7 @@ class PaperTradingController:
         return frame
 
     def _evaluate_new_signal(self, now: datetime) -> None:
+
         frame = self._fetch_closed_futures_candles(now)
         if len(frame) < 60:
             logger.info("No entry: need at least 60 completed five-minute candles; have %d", len(frame))
@@ -352,6 +358,12 @@ class PaperTradingController:
         open_trades = [t for t in trades if t.status == "OPEN"]
         if open_trades:
             logger.info("No entry: an open PAPER position already exists")
+            return
+
+        # Fail closed if the execution engine or emergency stop is unavailable.
+        execution = getattr(self, "execution", None)
+        if execution is None or not execution.kill_switch.permits_new_trade():
+            logger.warning("Emergency stop active or execution engine unavailable; refusing new PAPER entry")
             return
         option, quote = self._select_option(trade_option_type, float(latest["close"]), now)
         if option is None or quote is None:
@@ -448,7 +460,7 @@ class PaperTradingController:
             logger.warning("Duplicate open position prevented for %s", option["instrument_key"])
             return
         logger.warning(
-            "PAPER ENTRY trade_id=%s type=%s symbol=%s qty=%d timing=%s score=%d source=%s estimated_entry=%.2f initial_stop=%.2f target=%.2f estimated_stop_risk=₹%.2f reward_multiple=%.2f; charges excluded",
+            "PAPER ENTRY trade_id=%s type=%s symbol=%s qty=%d timing=%s score=%d source=%s estimated_entry=%.2f initial_stop=%.2f target=%.2f estimated_stop_risk=â‚¹%.2f reward_multiple=%.2f; charges excluded",
             trade_id, trade_option_type, option.get("trading_symbol"), sizing.quantity,
             timing.setup_type, timing.score, timing.directional_source,
             estimated_entry, stop, target, sizing.estimated_loss, reward_multiple,
@@ -493,37 +505,60 @@ class PaperTradingController:
         return None, None
 
     def _monitor_open_positions(self, now: datetime) -> None:
-        open_trades = [t for t in self.repository.get_paper_trades() if t.status == "OPEN"]
+        open_trades = [
+            trade
+            for trade in self.repository.get_paper_trades()
+            if trade.status == "OPEN"
+        ]
         if not open_trades:
             return
 
-        # Entry selection may use a capped option universe. An already-open
-        # contract must still be quoted and monitored even when it falls outside
-        # that entry universe.
-        options_by_key = {item["instrument_key"]: item for item in self.collector.options}
+        # New-entry selection is restricted to ACTIVE, unexpired contracts.
+        # Existing positions are different: they must remain eligible for
+        # quote monitoring even if their contract later becomes inactive,
+        # expired, or delisted.
+        collector_options_by_key = {
+            item["instrument_key"]: item
+            for item in self.collector.options
+            if item.get("instrument_key")
+        }
         verified_by_key = {
             item.instrument_key: item
             for item in self.repository.get_verified_instruments()
         }
+
+        options_by_key = {}
         missing_contracts = []
+
         for trade in open_trades:
-            if trade.instrument_key in options_by_key:
-                continue
             verified = verified_by_key.get(trade.instrument_key)
-            if verified is None or verified.instrument_type not in {"CE", "PE"}:
-                logger.error("Open PAPER trade %s has no verified option metadata", trade.id)
+
+            if verified is None:
+                logger.error(
+                    "Open PAPER trade %s has no verified option metadata",
+                    trade.id,
+                )
                 continue
-            expiry = str(verified.expiry)
-            if verified.contract_status != "ACTIVE" or date.fromisoformat(expiry) < now.astimezone(MARKET_TZ).date():
-                logger.error("Open PAPER trade %s contract is not active; monitoring quote request skipped", trade.id)
+
+            if (
+                verified.instrument_key != trade.instrument_key
+                or verified.instrument_type not in {"CE", "PE"}
+            ):
+                logger.error(
+                    "Open PAPER trade %s has invalid verified instrument metadata",
+                    trade.id,
+                )
                 continue
+
+            # Always use the verified contract tick size and instrument type.
+            # Do not apply ACTIVE/expiry entry filters to an existing position.
             option = {
                 "instrument_key": verified.instrument_key,
                 "trading_symbol": verified.trading_symbol,
                 "exchange": verified.exchange,
                 "segment": verified.segment,
                 "instrument_type": verified.instrument_type,
-                "expiry": expiry,
+                "expiry": str(verified.expiry),
                 "strike_price": verified.strike_price,
                 "lot_size": verified.lot_size,
                 "tick_size": verified.tick_size,
@@ -532,7 +567,12 @@ class PaperTradingController:
                 "contract_status": verified.contract_status,
             }
             options_by_key[trade.instrument_key] = option
-            missing_contracts.append(option)
+
+            # The regular options cycle already requests contracts present in
+            # the collector universe. Request an additional quote only when an
+            # open contract is outside that universe.
+            if trade.instrument_key not in collector_options_by_key:
+                missing_contracts.append(option)
 
         if missing_contracts:
             try:
@@ -551,7 +591,10 @@ class PaperTradingController:
             option = options_by_key.get(trade.instrument_key)
             if option is None:
                 continue
-            snapshot = self.repository.get_latest_market_quote(trade.instrument_key)
+
+            snapshot = self.repository.get_latest_market_quote(
+                trade.instrument_key
+            )
             if snapshot is None:
                 logger.warning(
                     "PAPER MONITOR: no market quote available for open trade_id=%s instrument=%s",
@@ -559,8 +602,8 @@ class PaperTradingController:
                     trade.instrument_key,
                 )
                 continue
-            quality_status = getattr(snapshot, "quality_status", None)
 
+            quality_status = getattr(snapshot, "quality_status", None)
             if quality_status != "VALID_FRESH":
                 logger.warning(
                     "PAPER MONITOR: quote quality rejected for trade_id=%s "
@@ -572,7 +615,6 @@ class PaperTradingController:
                 continue
 
             quote_time = as_utc(snapshot.response_timestamp)
-
             if quote_time is None:
                 logger.warning(
                     "PAPER MONITOR: invalid response timestamp for trade_id=%s "
@@ -581,30 +623,40 @@ class PaperTradingController:
                     trade.instrument_key,
                 )
                 continue
+
             quote = {
                 "instrument_key": trade.instrument_key,
                 "option_type": option.get("instrument_type"),
-                "timestamp": quote_time,  # freshness uses Upstox quote-response time
+                "timestamp": quote_time,
                 "bid_price": snapshot.bid_price,
                 "ask_price": snapshot.ask_price,
                 "ltp": snapshot.last_price,
                 "tick_size": option.get("tick_size"),
             }
+
             try:
                 outcomes = self.execution.process_quote(
-                    quote, now=now, max_age_seconds=MAX_EXECUTION_QUOTE_AGE_SECONDS, charges=0.0
+                    quote,
+                    now=now,
+                    max_age_seconds=MAX_EXECUTION_QUOTE_AGE_SECONDS,
+                    charges=0.0,
                 )
                 for outcome in outcomes:
                     if outcome.get("status") == "OPEN" and outcome.get("stop_updated"):
                         logger.info(
                             "PAPER TRAIL trade_id=%s previous_stop=%.2f new_stop=%.2f peak_bid=%.2f",
-                            trade.id, outcome["previous_stop_loss"], outcome["stop_loss"],
+                            trade.id,
+                            outcome["previous_stop_loss"],
+                            outcome["stop_loss"],
                             outcome["peak_mark_price"],
                         )
                     if outcome.get("status") == "CLOSED":
                         logger.warning(
                             "PAPER EXIT trade_id=%s reason=%s exit=%.2f net_pnl=%.2f (charges excluded)",
-                            outcome["trade_id"], outcome["exit_reason"], outcome["exit_price"], outcome["net_pnl"],
+                            outcome["trade_id"],
+                            outcome["exit_reason"],
+                            outcome["exit_price"],
+                            outcome["net_pnl"],
                         )
             except ValueError as exc:
                 logger.warning(
@@ -618,3 +670,4 @@ class PaperTradingController:
     def _trade_day(trade) -> date | None:
         opened = as_utc(getattr(trade, "opened_at", None))
         return opened.astimezone(MARKET_TZ).date() if opened else None
+

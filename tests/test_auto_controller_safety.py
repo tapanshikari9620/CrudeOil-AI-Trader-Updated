@@ -144,6 +144,53 @@ def test_open_position_is_monitored_after_product_switch(
     assert kwargs["now"] == STAMP
 
 
+@pytest.mark.parametrize(
+    "contract_status, expiry",
+    [
+        ("INACTIVE", "2026-01-19"),
+        ("EXPIRED", "2020-01-01"),
+        ("DELISTED", "2026-01-19"),
+    ],
+)
+def test_inactive_or_expired_open_position_is_still_monitored(
+    contract_status, expiry
+):
+    trade = make_open_trade("CRUDEOIL")
+    verified = make_verified_option("CRUDEOIL")
+    verified.contract_status = contract_status
+    verified.expiry = expiry
+    quote = make_quote_snapshot(trade.instrument_key)
+
+    repository = FakeRepository(
+        trades=[trade],
+        verified=[verified],
+        quote=quote,
+    )
+    execution = FakeExecution()
+    collector = FakeCollector()
+
+    controller = PaperTradingController.__new__(PaperTradingController)
+    controller.repository = repository
+    controller.execution = execution
+    controller.collector = collector
+
+    controller._monitor_open_positions(STAMP)
+
+    assert len(collector.quote_requests) == 1
+    collector_name, requested, observed_at = collector.quote_requests[0]
+
+    assert collector_name == "OPEN_POSITIONS"
+    assert requested[0]["instrument_key"] == trade.instrument_key
+    assert observed_at == STAMP
+
+    assert len(execution.processed_quotes) == 1
+    processed_quote, kwargs = execution.processed_quotes[0]
+
+    assert processed_quote["instrument_key"] == trade.instrument_key
+    assert processed_quote["tick_size"] == 0.1
+    assert kwargs["now"] == STAMP
+
+
 def test_open_position_without_verified_metadata_is_not_processed():
     trade = make_open_trade("CRUDEOIL")
 
@@ -228,7 +275,10 @@ def test_open_position_blocks_new_entry(monkeypatch):
 def test_missing_quote_generates_monitoring_warning(caplog):
     trade = make_open_trade("CRUDEOIL")
 
-    repository = FakeRepository(trades=[trade])
+    repository = FakeRepository(
+        trades=[trade],
+        verified=[make_verified_option("CRUDEOIL")],
+    )
     execution = FakeExecution()
     collector = FakeCollector()
 
@@ -251,6 +301,8 @@ def test_missing_quote_generates_monitoring_warning(caplog):
 
     assert "no market quote available" in caplog.text.lower()
     assert execution.processed_quotes == []
+
+
 @pytest.mark.parametrize(
     "quality_status",
     ["VALID_STALE", "INVALID", None],
@@ -265,6 +317,7 @@ def test_invalid_quote_quality_is_not_processed(quality_status, caplog):
 
     repository = FakeRepository(
         trades=[trade],
+        verified=[make_verified_option("CRUDEOIL")],
         quote=snapshot,
     )
     execution = FakeExecution()
@@ -290,6 +343,7 @@ def test_invalid_quote_quality_is_not_processed(quality_status, caplog):
     assert execution.processed_quotes == []
     assert "quote quality rejected" in caplog.text.lower()
 
+
 def test_stale_quote_generates_monitoring_warning(caplog):
     trade = make_open_trade("CRUDEOIL")
 
@@ -304,6 +358,7 @@ def test_stale_quote_generates_monitoring_warning(caplog):
 
     repository = FakeRepository(
         trades=[trade],
+        verified=[make_verified_option("CRUDEOIL")],
         quote=stale_quote,
     )
     execution = StaleExecution()
@@ -355,6 +410,10 @@ def test_one_position_value_error_does_not_block_another():
 
     repository = FakeRepository(
         trades=[first_trade, second_trade],
+        verified=[
+            make_verified_option("CRUDEOIL"),
+            make_verified_option("CRUDEOILM"),
+        ],
         quotes=quotes,
     )
     execution = SelectiveExecution()
@@ -414,11 +473,9 @@ def test_position_monitoring_runs_when_options_collection_fails():
     assert monitored == [STAMP]
     assert controller._last_options_poll == 20.0
 
-    def test_trade_day_uses_ist_timezone():
-        from paper_trading.auto_controller import PaperTradingController
+def test_trade_day_uses_ist_timezone():
+    trade = SimpleNamespace(
+        opened_at=datetime(2026, 1, 2, 18, 45, tzinfo=timezone.utc)
+    )
 
-        trade = SimpleNamespace(
-            opened_at=datetime(2026, 1, 2, 18, 45, tzinfo=timezone.utc)
-        )
-
-        assert PaperTradingController._trade_day(trade).isoformat() == "2026-01-03"
+    assert PaperTradingController._trade_day(trade).isoformat() == "2026-01-03"
